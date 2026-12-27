@@ -200,6 +200,8 @@ jobs:
               'CONFIG_PACKAGE_coreutils-timeout=y',
               'CONFIG_PACKAGE_squashfs-tools-mksquashfs=y',
               'CONFIG_PACKAGE_zram-swap=y',
+              'CONFIG_PACKAGE_kmod-pstore=y',
+              'CONFIG_PACKAGE_kmod-ramoops=y',
           ]
           missing = [r for r in required if r not in lines]
           assert not missing, f'Missing symbols: {missing}'

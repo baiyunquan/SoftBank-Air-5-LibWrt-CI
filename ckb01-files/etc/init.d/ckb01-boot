@@ -7,6 +7,13 @@ start() {
 	local root_dev root_name boot_dev mnt
 	. /lib/functions/system.sh
 	[ "$(board_name)" = "oppo,ckb01" ] || return 0
+	if grep -qw pstore /proc/filesystems && [ -d /sys/fs/pstore ]; then
+		awk '$2 == "/sys/fs/pstore" { found=1 } END { exit !found }' /proc/mounts || \
+			mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
+		if ls /sys/fs/pstore/* >/dev/null 2>&1; then
+			logger -t ckb01-boot -p daemon.warn "pstore crash dump present in /sys/fs/pstore"
+		fi
+	fi
 	. /lib/functions/ckb01-block.sh
 	root_dev=$(ckb01_root_device)
 	case "$root_dev" in /dev/sd*2) ;; *) return 0;; esac
