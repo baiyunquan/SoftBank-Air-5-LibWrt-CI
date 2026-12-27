@@ -26,7 +26,7 @@ REQUIRED_MODULES = ("mhi_pci_generic", "mhi_wwan_ctrl")
 WIRELESS_FILES = (
     "lib/functions/ckb01-wifi.sh", "etc/hotplug.d/firmware/10-ckb01-caldata",
     "etc/init.d/ckb01-caldata", "etc/rc.d/S09ckb01-caldata",
-    "etc/init.d/ckb01-wifi", "etc/rc.d/S95ckb01-wifi", "usr/sbin/ckb01-wifi-setup",
+    "etc/init.d/ckb01-wifi", "etc/rc.d/S96ckb01-wifi", "usr/sbin/ckb01-wifi-setup",
     "usr/sbin/iw", "usr/bin/iwinfo", "usr/sbin/hostapd",
     "lib/firmware/IPQ8074/q6_fw.mdt", "lib/firmware/IPQ8074/m3_fw.mdt",
     "lib/firmware/regulatory.db",

@@ -1,22 +1,35 @@
 #!/bin/sh /etc/rc.common
-# Revalidate this unit's ART before S10boot loads ath11k. /tmp is new each boot,
-# while a persistent root may already contain the previous calibration file.
+# Keep this unit's calibration in RAM, even with a persistent USB overlay.
 START=09
 
 start() {
 	. /lib/functions/system.sh
 	[ "$(board_name)" = oppo,ckb01 ] || return 0
 	. /lib/functions/ckb01-wifi.sh
-	local art size
+	local art size fw bdf ram state cal
+	fw=/lib/firmware/ath11k/IPQ8074/hw2.0
+	bdf="$fw/board-2.bin"
+	[ ! -f "/rom$bdf" ] || bdf="/rom$bdf"
+	state=/tmp/ckb01-caldata.status
+	cal=cal-ahb-c000000.wifi.bin
 	art=$(ckb01_find_art_chardev)
 	size=
 	[ -z "$art" ] || size=$(cat "/sys/class/mtd/${art##*/}/size" 2>/dev/null)
-	if ckb01_caldata_extract "$art" "$size" \
-		/lib/firmware/ath11k/IPQ8074/hw2.0/cal-ahb-c000000.wifi.bin \
-		/tmp/ckb01-caldata.status; then
-		echo 'ckb01-caldata: unit ART validated before ath11k startup'
-	else
-		echo 'ckb01-caldata: validation failed; inspect /tmp/ckb01-caldata.status' >&2
+	# Bind a private copy of the board directory before loading ath11k.
+	# Never persist a unit-specific file or fall back to an old upper layer.
+	if ! awk -v dir="$fw" '$2 == dir && $3 == "tmpfs" { ok=1 } END { exit !ok }' /proc/mounts; then
+		ram=$(mktemp -d /tmp/ckb01-ath11k.XXXXXX) || return 1
+		if ! mkdir -p "$fw" || ! cp "$bdf" "$ram/board-2.bin" ||
+		   ! mount -o bind "$ram" "$fw"; then
+			rm -rf "$ram"
+			printf 'status=failed\nreason=cannot mount RAM firmware directory\n' >"$state"
+			logger -t ckb01-caldata 'Cannot mount RAM firmware directory'
+			return 1
+		fi
+	fi
+	if ! ckb01_caldata_extract "$art" "$size" "$fw/$cal" "$state"; then
+		rm -f "$fw/$cal"
 		return 1
 	fi
+	echo 'ckb01-caldata: unit ART validated in RAM before ath11k startup'
 }
