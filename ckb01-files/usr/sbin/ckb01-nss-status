@@ -1,0 +1,58 @@
+#!/bin/sh
+set -u
+
+echo "=== MEMORY ==="
+free -m
+
+echo "=== NSS SYSCTL (N2H / RPS / CLOCK) ==="
+sysctl dev.nss.clock.auto_scale \
+  dev.nss.general.redirect \
+  dev.nss.rps.enable \
+  dev.nss.rps.hash_bitmap \
+  dev.nss.n2hcfg.extra_pbuf_core0 \
+  dev.nss.n2hcfg.extra_pbuf_core1 \
+  dev.nss.n2hcfg.n2h_empty_pool_buf_core0 \
+  dev.nss.n2hcfg.n2h_empty_pool_buf_core1 \
+  dev.nss.n2hcfg.n2h_high_water_core0 \
+  dev.nss.n2hcfg.n2h_high_water_core1 \
+  dev.nss.n2hcfg.n2h_wifi_pool_buf 2>/dev/null || true
+
+echo "=== NSS CPU LOAD (CORE 0 & CORE 1) ==="
+cat /sys/kernel/debug/qca-nss-drv/stats/cpu_load_ubi 2>/dev/null || true
+
+echo "=== ECM ACCELERATION ==="
+printf "db_connections: %s\n" "$(cat /sys/kernel/debug/ecm/ecm_db/connection_count_simple 2>/dev/null || echo n/a)"
+printf "ipv4_accel: %s (tcp=%s udp=%s)\n" \
+  "$(cat /sys/kernel/debug/ecm/ecm_nss_ipv4/accelerated_count 2>/dev/null || echo n/a)" \
+  "$(cat /sys/kernel/debug/ecm/ecm_nss_ipv4/tcp_accelerated_count 2>/dev/null || echo n/a)" \
+  "$(cat /sys/kernel/debug/ecm/ecm_nss_ipv4/udp_accelerated_count 2>/dev/null || echo n/a)"
+printf "ipv6_accel: %s (tcp=%s udp=%s)\n" \
+  "$(cat /sys/kernel/debug/ecm/ecm_nss_ipv6/accelerated_count 2>/dev/null || echo n/a)" \
+  "$(cat /sys/kernel/debug/ecm/ecm_nss_ipv6/tcp_accelerated_count 2>/dev/null || echo n/a)" \
+  "$(cat /sys/kernel/debug/ecm/ecm_nss_ipv6/udp_accelerated_count 2>/dev/null || echo n/a)"
+
+echo "=== RMNET_NSS MODULE COUNTERS ==="
+if [ -d /sys/module/rmnet_nss/parameters ]; then
+  for p in /sys/module/rmnet_nss/parameters/*; do
+    [ -r "$p" ] && printf "%s = %s\n" "$(basename "$p")" "$(cat "$p")"
+  done
+else
+  echo "rmnet_nss not loaded"
+fi
+
+echo "=== NSS RMNET_RX STATS ==="
+cat /sys/kernel/debug/qca-nss-drv/stats/rmnet_rx 2>/dev/null | head -n 45 || echo "rmnet_rx stats unavailable"
+
+echo "=== NSS C2C STATS ==="
+cat /sys/kernel/debug/qca-nss-drv/stats/c2c_tx 2>/dev/null | head -n 35 || echo "c2c_tx stats unavailable"
+cat /sys/kernel/debug/qca-nss-drv/stats/c2c_rx 2>/dev/null | head -n 35 || echo "c2c_rx stats unavailable"
+
+echo "=== NSS N2H POOL SUMMARY ==="
+grep -E "N2H [01]|pbuf_ocm_|pbuf_def_|payload_alloc_fails|queue_drops|rx_pkts|tx_pkts" \
+  /sys/kernel/debug/qca-nss-drv/stats/n2h 2>/dev/null || true
+
+echo "=== NSS & MHI IRQS ==="
+grep -E "nss_queue|nss_empty_buf|GICv2m-PCI-MSI-0000:01:00.0" /proc/interrupts 2>/dev/null || true
+
+echo "=== SKB RECYCLER ==="
+cat /proc/net/skb_recycler/count 2>/dev/null || true

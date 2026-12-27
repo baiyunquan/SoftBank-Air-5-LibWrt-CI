@@ -1,0 +1,385 @@
+name: Build Air 5 LibWrt (IPQ8072A Dual-Core NSS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      libwrt_repo:
+        description: 'LibWrt source repository (owner/repo)'
+        type: string
+        required: true
+        default: 'baiyunquan/SoftBank-Air-5-LibWrt'
+      libwrt_ref:
+        description: 'LibWrt branch, tag, or commit SHA'
+        type: string
+        required: true
+        default: 'oppo-ckb01-upstream'
+      nss_fw:
+        description: 'QSDK NSS Firmware Version'
+        type: choice
+        required: true
+        default: '12.5'
+        options:
+          - '12.5'
+          - '11.4'
+      publish_release:
+        description: 'Publish GitHub Release?'
+        type: boolean
+        required: false
+        default: false
+      release_tag:
+        description: 'Release tag (default: air5-libwrt-YYYYMMDD-shortSHA)'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: air5-libwrt-ci-${{ inputs.libwrt_repo }}-${{ inputs.libwrt_ref }}
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Shanghai
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  build:
+    name: Compile OPPO CKB01 (LibWrt 25.12-nss)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          sudo apt-get -yqq update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison bsdextrautils build-essential bzip2 ca-certificates ccache clang \
+            cmake cpio curl device-tree-compiler dos2unix dosfstools \
+            e2fsprogs fakeroot fdisk file flex gawk gettext git jq \
+            libbpf-dev libclang-dev libdw-dev libelf-dev libncurses-dev \
+            libssl-dev lld llvm mtools ninja-build patch perl pkgconf \
+            python3 python3-cryptography python3-dev python3-packaging \
+            python3-pyelftools python3-setuptools rsync squashfs-tools \
+            swig u-boot-tools unzip wget xz-utils zlib1g-dev zstd
+          sudo apt-get clean
+          sudo timedatectl set-timezone "$TZ"
+
+      - name: Maximize build disk space
+        uses: easimon/maximize-build-space@master
+        with:
+          swap-size-mb: 1024
+          temp-reserve-mb: 256
+          root-reserve-mb: 2048
+
+      - name: Checkout SoftBank-Air-5-LibWrt-CI
+        uses: actions/checkout@v7
+        with:
+          path: ci
+
+      - name: Checkout LibWrt source tree
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.libwrt_repo }}
+          ref: ${{ inputs.libwrt_ref }}
+          path: wrt
+
+      - name: Clean unreachable CN mirrors for Actions runner
+        working-directory: wrt
+        run: |
+          set -euo pipefail
+          mkdir -p ../logs ../artifacts
+          df -h . /
+          if [ -f scripts/projectsmirrors.json ]; then
+            jq -e --tab 'del(.[][] | select(test(".cn/|tencent|aliyun")))' \
+              scripts/projectsmirrors.json > scripts/projectsmirrors.json.tmp
+            mv -- scripts/projectsmirrors.json.tmp scripts/projectsmirrors.json
+          fi
+
+      - name: Compute build cache keys
+        id: cache_keys
+        working-directory: wrt
+        run: |
+          set -euo pipefail
+          tc_hash="$(git rev-parse HEAD:toolchain)-$(git rev-parse HEAD:tools)"
+          short_hash="$(printf '%s' "$tc_hash" | sha256sum | cut -c1-16)"
+          echo "tc_key=libwrt-air5-tc-${short_hash}" >> "$GITHUB_OUTPUT"
+          echo "dl_key=libwrt-air5-dl-${short_hash}-${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+          echo "dl_prefix=libwrt-air5-dl-${short_hash}-" >> "$GITHUB_OUTPUT"
+          echo "wrt_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "wrt_short=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore toolchain and ccache
+        id: cache_tc
+        uses: actions/cache/restore@v6
+        with:
+          key: ${{ steps.cache_keys.outputs.tc_key }}
+          restore-keys: libwrt-air5-tc-
+          path: |
+            wrt/.ccache
+            wrt/staging_dir/host*
+            wrt/staging_dir/tool*
+
+      - name: Touch restored toolchain stamps
+        if: steps.cache_tc.outputs.cache-matched-key != ''
+        working-directory: wrt
+        run: |
+          find staging_dir -type d -name stamp -not -path '*target*' | while read -r dir; do
+            find "$dir" -type f -exec touch {} +
+          done
+          mkdir -p tmp
+          echo "1" > tmp/.build
+          echo "Restored toolchain cache: ${{ steps.cache_tc.outputs.cache-matched-key }}"
+
+      - name: Restore source downloads cache
+        uses: actions/cache@v6
+        with:
+          path: wrt/dl
+          key: ${{ steps.cache_keys.outputs.dl_key }}
+          restore-keys: |
+            ${{ steps.cache_keys.outputs.dl_prefix }}
+            libwrt-air5-dl-
+
+      - name: Inject CKB01 packages and USB/NAND persistence init overlay
+        run: |
+          set -euo pipefail
+          mkdir -p wrt/package/ckb01
+          rsync -a --delete ci/packages/ wrt/package/ckb01/
+          install -m 0755 ci/overlays/target/linux/generic/other-files/init \
+            wrt/target/linux/generic/other-files/init
+
+      - name: Update and install feeds
+        working-directory: wrt
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a 2>&1 | tee ../logs/feeds-update.log
+          bash ../ci/scripts/ckb01/patch-nss-feeds.sh 2>&1 | tee ../logs/patch-nss-feeds.log
+          ./scripts/feeds install -a 2>&1 | tee ../logs/feeds-install.log
+
+      - name: Prepare CKB01 512M configuration and build-id
+        working-directory: wrt
+        run: |
+          set -euo pipefail
+          cp ../ci/config/ckb01-libwrt-512m.config .config
+          if [ "${{ inputs.nss_fw || '12.5' }}" = "11.4" ]; then
+            sed -i 's/^CONFIG_NSS_FIRMWARE_VERSION_12_5=y/# CONFIG_NSS_FIRMWARE_VERSION_12_5 is not set/' .config
+            echo 'CONFIG_NSS_FIRMWARE_VERSION_11_4=y' >> .config
+          fi
+          make defconfig 2>&1 | tee ../logs/defconfig.log
+
+          # Advisory validation of critical 512M NSS & CKB01 symbols (never blocks build).
+          if ! python3 - <<'PY'
+          from pathlib import Path
+          lines = set(Path('.config').read_text().splitlines())
+          required = [
+              'CONFIG_TARGET_qualcommax_ipq807x_DEVICE_oppo_ckb01=y',
+              'CONFIG_TARGET_ROOTFS_INITRAMFS=y',
+              'CONFIG_TARGET_ROOTFS_TARGZ=y',
+              'CONFIG_NSS_MEM_PROFILE_MEDIUM=y',
+              'CONFIG_ATH11K_MEM_PROFILE_512M=y',
+              'CONFIG_ATH11K_NSS_SUPPORT=y',
+              'CONFIG_PACKAGE_ipq-wifi-oppo_ckb01=y',
+              'CONFIG_PACKAGE_kmod-qca-nss-dp=y',
+              'CONFIG_PACKAGE_kmod-qca-nss-drv=y',
+              'CONFIG_NSS_DRV_C2C_ENABLE=y',
+              'CONFIG_NSS_DRV_RMNET_ENABLE=y',
+              'CONFIG_PACKAGE_kmod-rmnet-nss=y',
+              'CONFIG_PACKAGE_kmod-qca-nss-ecm=y',
+              'CONFIG_PACKAGE_kmod-fs-ext4=y',
+              'CONFIG_PACKAGE_kmod-mhi-pci-generic=y',
+              'CONFIG_PACKAGE_kmod-mhi-wwan-ctrl=y',
+              'CONFIG_PACKAGE_kmod-mhi-net=y',
+              'CONFIG_PACKAGE_kmod-qrtr-mhi=y',
+              'CONFIG_PACKAGE_kmod-rmnet=y',
+              'CONFIG_PACKAGE_ckb01-modem=y',
+              'CONFIG_PACKAGE_ckb01-oem-tools=y',
+              'CONFIG_PACKAGE_luci-app-ckb01-modem=y',
+              'CONFIG_PACKAGE_qmi-utils=y',
+              'CONFIG_PACKAGE_coreutils-timeout=y',
+              'CONFIG_PACKAGE_squashfs-tools-mksquashfs=y',
+              'CONFIG_PACKAGE_zram-swap=y',
+          ]
+          missing = [r for r in required if r not in lines]
+          assert not missing, f'Missing symbols: {missing}'
+          assert 'CONFIG_NSS_MEM_PROFILE_HIGH=y' not in lines, '1G NSS profile must NOT be active on 512MB Air 5'
+          print('All critical CKB01 512M LibWrt symbols verified.')
+          PY
+          then
+            echo '::warning title=CKB01 config validation::Some expected symbols changed after defconfig; inspect config.buildinfo. Continuing compile.'
+          fi
+
+          # Stage CKB01 runtime overlay into LibWrt files/ and embed matching
+          # build-id in both initramfs and rootfs.tar.gz for USB/SDX55-NAND boot.
+          rm -rf files
+          rsync -a ../ci/ckb01-files/ files/
+          mkdir -p files/usr/share/ckb01-system
+          {
+            git rev-parse HEAD
+            git -C ../ci rev-parse HEAD
+            sha256sum .config
+          } | sha256sum | awk '{print $1}' > files/usr/share/ckb01-system/build-id
+          echo "CKB01 build-id: $(cat files/usr/share/ckb01-system/build-id)"
+
+          {
+            echo "CI Repo: $GITHUB_REPOSITORY@$GITHUB_SHA"
+            echo "LibWrt Source: ${{ inputs.libwrt_repo }}@${{ inputs.libwrt_ref }} ($(git rev-parse HEAD))"
+            echo "NSS FW input: ${{ inputs.nss_fw || '12.5' }}"
+            cat target/linux/generic/kernel-6.12
+            cat feeds.conf.default
+            for feed in feeds/*; do
+              if [ -d "$feed/.git" ] || [ -f "$feed/.git" ]; then
+                echo "Feed $(basename "$feed"): $(git -C "$feed" rev-parse HEAD)"
+              fi
+            done
+          } > ../logs/source-versions.txt
+          cp .config ../logs/config.buildinfo
+
+      - name: Download build sources
+        working-directory: wrt
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if make download -j8 2>&1 | tee -a ../logs/download.log; then
+              find dl -size -1024c -exec ls -l {} \; -exec rm -f {} \;
+              exit 0
+            fi
+            echo "Download attempt $attempt failed" >&2
+            sleep 5
+          done
+          exit 1
+
+      - name: Compile Air 5 LibWrt firmware
+        id: compile
+        working-directory: wrt
+        env:
+          CCACHE_COMPILERCHECK: content
+          CCACHE_MAXSIZE: 4G
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" 2>&1 | tee ../logs/build.log || \
+            make -j1 V=s 2>&1 | tee -a ../logs/build.log
+
+      - name: Save toolchain and ccache
+        if: success() && steps.cache_tc.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          key: ${{ steps.cache_keys.outputs.tc_key }}
+          path: |
+            wrt/.ccache
+            wrt/staging_dir/host*
+            wrt/staging_dir/tool*
+
+      - name: Package FIT, USB, and SDX55-NAND images
+        id: package_images
+        if: steps.compile.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          mkdir -p artifacts logs
+          cp logs/source-versions.txt logs/config.buildinfo artifacts/
+
+          find wrt/bin/targets/qualcommax/ipq807x wrt/build_dir -type f \
+            \( -name '*oppo_ckb01*' -o -name '*-rootfs.tar.gz' -o -path '*/usr/*initramfs*' \) \
+            -printf '%p %s bytes\n' | sort | tee logs/build-artifact-inventory.txt
+
+          find wrt/bin/targets/qualcommax/ipq807x -maxdepth 1 -type f \
+            \( -name '*.manifest' -o -name '*.buildinfo' -o -name 'profiles.json' \) \
+            -exec cp {} artifacts/ \;
+
+          mapfile -t fits < <(find wrt/bin/targets/qualcommax/ipq807x -maxdepth 1 \
+            -name '*-oppo_ckb01-initramfs-uImage.itb' -type f | sort)
+          if [[ ${#fits[@]} -eq 0 ]]; then
+            echo '::warning title=CKB01 FIT missing::No compiled CKB01 FIT found; metadata and logs will still be uploaded.'
+            exit 0
+          fi
+
+          # Always preserve the raw compiled FIT as fallback.
+          cp "${fits[0]}" artifacts/uimage-initramfs.itb
+          cp "${fits[0]}" artifacts/libwrt-qualcommax-ipq807x-oppo_ckb01-initramfs-uImage.itb
+
+          rootfs_tar="$(find wrt/bin/targets/qualcommax/ipq807x -maxdepth 1 \
+            \( -name '*-oppo_ckb01*-rootfs.tar.gz' -o -name '*-qualcommax-ipq807x-rootfs.tar.gz' \) \
+            -type f | sort | head -n 1 || true)"
+
+          rootfs_opts=()
+          if [[ -n "$rootfs_tar" && -s "$rootfs_tar" ]]; then
+            echo "Found rootfs tarball: $rootfs_tar"
+            cp "$rootfs_tar" artifacts/
+            rootfs_opts=(--rootfs "$rootfs_tar")
+            if ! python3 ci/scripts/ckb01/ckb01-sdx55-rw-image.py "$rootfs_tar" \
+              --output artifacts/nand 2>&1 | tee logs/nand-image.log; then
+              echo '::warning title=CKB01 NAND packaging::SDX55 NAND image packaging warned/failed; continuing with other artifacts.'
+            fi
+          else
+            echo '::warning title=CKB01 rootfs missing::No rootfs tarball found; packaging RAM-only USB images.'
+          fi
+
+          if ! python3 ci/scripts/ckb01/ckb01-usb-image.py artifacts/uimage-initramfs.itb \
+            "${rootfs_opts[@]}" --compressed --output artifacts 2>&1 | tee logs/usb-image.log; then
+            echo '::warning title=CKB01 USB packaging::Persistent USB image packaging warned/failed; raw FIT remains retained.'
+          fi
+
+          if ! python3 ci/scripts/ckb01/ckb01-usb-default-image.py artifacts/uimage-initramfs.itb \
+            --output artifacts 2>&1 | tee logs/usb-default-image.log; then
+            echo '::warning title=CKB01 Superfloppy packaging::Stock-boot USB image packaging warned/failed; other artifacts remain retained.'
+          fi
+
+          (cd artifacts && find . -type f ! -name sha256sums -print0 \
+            | sort -z | xargs -0 sha256sum) > logs/artifact-sha256sums
+          cp logs/artifact-sha256sums artifacts/sha256sums
+
+          {
+            echo '## SoftBank Air 5 (OPPO CKB01) - LibWrt 25.12-nss (Dual-Core NSS + USB/NAND Persistence)'
+            echo "- CI Commit: \`$GITHUB_SHA\`"
+            echo "- LibWrt Source: \`${{ inputs.libwrt_repo }}@${{ inputs.libwrt_ref }}\` (\`${{ steps.cache_keys.outputs.wrt_sha }}\`)"
+            echo "- NSS Firmware: \`${{ inputs.nss_fw || '12.5' }}\` (512MB \`NSS_MEM_PROFILE_MEDIUM\` + \`ATH11K_MEM_PROFILE_512M\` + \`skb_recycler\` + compact dual-core pbuf)"
+            echo "- NSS Core 0 + Core 1: dual-core enabled (PPE/EDMA + \`ath11k\` \`wifili\` + \`rmnet_nss\` + \`qca-nss-ecm\` RAWIP + C2C + multi-CPU RPS)"
+            echo "- Persistence: SquashFS lower + ext4 \`AIR5ROOT\` upper/work for both external USB (\`air5-ckb01-usb.img.gz\`) and SDX55 NAND Dual-LUN (\`nand/air5-rw.img.gz\` + \`ckb01-sdx55-upgrade\`)"
+            echo "- LAN1 (PHY8): WAN (DHCP); LAN2 (PHY9): LAN (\`192.168.5.1\`)"
+            echo "- Artifacts: \`uimage-initramfs.itb\`, \`air5-ckb01-usb.img.gz\`, \`air5-ckb01-usb-default.img.gz\`, \`nand/air5-rw.img\`, \`nand/air5-rw.img.gz\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: air5-libwrt-artifacts-${{ steps.cache_keys.outputs.wrt_short || github.sha }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: air5-libwrt-logs-${{ steps.cache_keys.outputs.wrt_short || github.sha }}
+          path: logs/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: >-
+          inputs.publish_release &&
+          steps.compile.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-air5-libwrt-$(date -u +%Y%m%d)-${{ steps.cache_keys.outputs.wrt_short }}}"
+          files=()
+          for f in \
+            artifacts/libwrt-qualcommax-ipq807x-oppo_ckb01-initramfs-uImage.itb \
+            artifacts/air5-ckb01-usb.img.gz \
+            artifacts/air5-ckb01-usb-default.img.gz \
+            artifacts/nand/air5-rw.img.gz; do
+            [ -s "$f" ] && files+=("$f")
+          done
+          gh release create "$TAG" "${files[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "SoftBank Air 5 LibWrt ($TAG)" \
+            --notes "Built from \`${{ inputs.libwrt_repo }}@${{ steps.cache_keys.outputs.wrt_sha }}\` + CI \`$GITHUB_SHA\` (LibWrt 25.12-nss, QSDK NSS ${{ inputs.nss_fw || '12.5' }}, 512MB dual-core NSS profile)." \
+            --prerelease

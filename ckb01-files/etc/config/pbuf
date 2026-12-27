@@ -1,0 +1,14 @@
+# SoftBank Air 5 (OPPO CKB01) 512MB Dual-Core NSS Compact Buffer Profile
+# Core 0: IPv4/IPv6 NAT, PPE/EDMA, ath11k Wi-Fi (trimmed to 2.4 MB extra pbuf)
+# Core 1: rmnet_rx (SDX55 5G cellular) + C2C (1.0 MB dedicated extra pbuf)
+config general opt
+	option auto_scale 'off'
+	option memory_profile '512mb'
+	option extra_pbuf_core0 '2400000'
+	option n2h_high_water_core0 '24576'
+	option n2h_wifi_pool_buf '8192'
+	option extra_pbuf_core1 '1000000'
+	option n2h_high_water_core1 '12288'
+	option n2h_queue_limit_core0 '256'
+	option n2h_queue_limit_core1 '256'
+	option scaling_governor 'performance'

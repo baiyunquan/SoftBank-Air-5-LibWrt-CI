@@ -1,0 +1,32 @@
+From: baiyunquan <liaic@outlook.com>
+Subject: [PATCH] qca-nss-ecm: enable RAWIP support when kmod-rmnet-nss is selected
+
+Enable ECM_INTERFACE_RAWIP_ENABLE=y when either kmod-qmi_wwan_q or
+kmod-rmnet-nss is selected, and record CONFIG_PACKAGE_kmod-rmnet-nss
+in PKG_CONFIG_DEPENDS so QCA NSS ECM accelerates mainline Linux rmnet
+ARPHRD_RAWIP interfaces (e.g. OPPO CKB01 / SDX55 rmnet_data0) via
+NSS Core 1 rmnet_rx + C2C.
+
+Signed-off-by: baiyunquan <liaic@outlook.com>
+
+--- a/qca-nss-ecm/Makefile
++++ b/qca-nss-ecm/Makefile
+@@ -16,7 +16,8 @@
+ PKG_BUILD_FLAGS:=gc-sections lto
+ 
+ PKG_CONFIG_DEPENDS:= \
+-	CONFIG_NSS_DRV_PPPOE_ENABLE
++	CONFIG_NSS_DRV_PPPOE_ENABLE \
++	CONFIG_PACKAGE_kmod-rmnet-nss
+ 
+ include $(INCLUDE_DIR)/kernel.mk
+ include $(INCLUDE_DIR)/package.mk
+@@ -192,7 +193,7 @@
+ ECM_MAKE_OPTS+=ECM_INTERFACE_BOND_ENABLE=y
+ endif
+ 
+-ifneq ($(CONFIG_PACKAGE_kmod-qmi_wwan_q),)
++ifneq ($(CONFIG_PACKAGE_kmod-qmi_wwan_q)$(CONFIG_PACKAGE_kmod-rmnet-nss),)
+ ECM_MAKE_OPTS+=ECM_INTERFACE_RAWIP_ENABLE=y
+ endif
+ 
