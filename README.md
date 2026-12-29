@@ -8,7 +8,7 @@
 
 1. **主线源码（[SoftBank-Air-5-LibWrt](https://github.com/baiyunquan/SoftBank-Air-5-LibWrt) 分支 `oppo-ckb01-upstream` → 待合并至 `LiBwrt/LibWrt:25.12-nss`）**：
    - 板级 DTS（`ipq8072-ckb01.dts`，双核 NSS + GICv2m MSI + 512MB）、`ipq807x.mk`、`02_network`、`11-ath11k-caldata`、`uboot-envtools`、`ipq-wifi-oppo_ckb01`
-   - 严格板级门控的 SDX55 MHI 内核补丁（`950` / `951`）
+   - 严格板级门控的 SDX55 MHI 内核补丁（`1001` / `1002`）
    - `qca-nss-pbuf.init` 可选双核 UCI 覆盖支持
    - 纯 GPL-2.0 内核模块 `package/kernel/rmnet-nss`
 2. **本仓库（`SoftBank-Air-5-LibWrt-CI`）**：
@@ -33,7 +33,7 @@
 
 ## 构建产物说明
 
-- `libwrt-qualcommax-ipq807x-oppo_ckb01-initramfs-uImage.itb` / `uimage-initramfs.itb`：原始 FIT 引导镜像
-- `air5-ckb01-usb.img.gz`：双分区 MBR 持久化 U 盘镜像（分区 1 `AIR5BOOT` FAT16 + 分区 2 `AIR5ROOT` SquashFS+ext4 Overlay，首次启动自动扩容）
+- `libwrt-qualcommax-ipq807x-oppo_ckb01-initramfs-uImage.itb` / `uimage-initramfs.itb`（及 `.sha256`）：原始 FIT 引导镜像，已按 `SoftBank-Air-5-U-Boot` `air5_fit_ok()` 规格做非阻塞校验，`/init` 支持解析 U-Boot 传入的 `air5.boot_source=ram|external|internal`
+- `air5-ckb01-usb.img.gz`：双分区 MBR 持久化 U 盘镜像（分区 1 `AIR5BOOT` FAT16 + 分区 2 `AIR5ROOT` SquashFS+ext4 Overlay，首次启动自动扩容外置 U 盘，跳过内置 SDX55 虚拟盘）
 - `air5-ckb01-usb-default.img.gz`：原厂 U-Boot `usb 0:0` 整盘 FAT16 Superfloppy 临时 RAM 启动镜像
-- `nand/air5-rw.img.gz`：SDX55 `/data/air5-openwrt/air5-rw.img` 110 MiB 双 LUN 持久化镜像（亦可在 USB 系统内直接运行 `ckb01-sdx55-upgrade` 一键写入）
+- `nand/air5-rw.img` / `nand/air5-rw.img.gz` / `nand/air5-rw.img.sha256`：SDX55 `/data/air5-openwrt/air5-rw.img` **140 MiB**（`146,800,640` 字节）双 LUN 持久化镜像，严格通过 `SoftBank-Air-5-U-Boot` `air5_layout()` 校验，可直接解压后配合 `air5-rw.img.sha256` 在 U-Boot Web 恢复页刷入 LUN1（注意保持与 LUN0 内核 `BUILD_ID` 一致），亦可在外置 USB 系统内直接运行 `ckb01-sdx55-upgrade` 一键写入 LUN0 + LUN1

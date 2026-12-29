@@ -19,6 +19,42 @@ make_block_node() {
 	mknod "/dev/$name" b "${numbers%:*}" "${numbers#*:}"
 }
 
+get_boot_source() {
+	local arg
+	for arg in $(cat /proc/cmdline 2>/dev/null); do
+		case "$arg" in
+			air5.boot_source=*)
+				echo "${arg#air5.boot_source=}"
+				return 0
+				;;
+		esac
+	done
+	return 1
+}
+
+match_boot_source() {
+	local name="$1" devpath
+	case "$BOOT_SOURCE" in
+		external)
+			devpath=$(readlink -f "/sys/class/block/$name" 2>/dev/null || :)
+			case "$devpath" in
+				*/8a00000.usb/*|*/8af8800.usb/*) return 0 ;;
+				*) return 1 ;;
+			esac
+			;;
+		internal)
+			devpath=$(readlink -f "/sys/class/block/$name" 2>/dev/null || :)
+			case "$devpath" in
+				*/8c00000.usb/*|*/8cf8800.usb/*) return 0 ;;
+				*) return 1 ;;
+			esac
+			;;
+		*)
+			return 0
+			;;
+	esac
+}
+
 find_usb_root() {
 	local partition name label
 	ROOT_DEV=""
@@ -26,6 +62,7 @@ find_usb_root() {
 		[ -r "$partition/partition" ] || continue
 		[ "$(cat "$partition/partition")" = 2 ] || continue
 		name=${partition##*/}
+		match_boot_source "$name" || continue
 		make_block_node "$name" || continue
 		label=$(ckb01_block_label "/dev/$name")
 		[ "$label" = AIR5ROOT ] || continue
@@ -51,62 +88,68 @@ mkdir -p /proc /sys /dev /tmp "$NEW_ROOT"
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 
+BOOT_SOURCE=$(get_boot_source || :)
 if tr '\000' '\n' </sys/firmware/devicetree/base/compatible | grep -qx 'oppo,ckb01'; then
-	boot_log "loading early USB/storage modules"
-	# Same boot-module entry point as procd init; do not load modules.d here
-	# (ath11k calibration hotplug must run in the final root).
-	# LibWrt BusyBox does not compile the timeout applet; use PATH timeout
-	# (coreutils-timeout) when available and fall back to direct kmodloader.
-	if command -v timeout >/dev/null 2>&1; then
-		if ! timeout 20 /sbin/kmodloader /etc/modules-boot.d/; then
-			boot_log "early module load reported an error/timeout; continuing discovery"
+	if [ "$BOOT_SOURCE" = "ram" ]; then
+		boot_log "air5.boot_source=ram requested by U-Boot; skipping AIR5ROOT discovery"
+	else
+		[ -n "$BOOT_SOURCE" ] && boot_log "air5.boot_source=$BOOT_SOURCE requested by U-Boot"
+		boot_log "loading early USB/storage modules"
+		# Same boot-module entry point as procd init; do not load modules.d here
+		# (ath11k calibration hotplug must run in the final root).
+		# LibWrt BusyBox does not compile the timeout applet; use PATH timeout
+		# (coreutils-timeout) when available and fall back to direct kmodloader.
+		if command -v timeout >/dev/null 2>&1; then
+			if ! timeout 20 /sbin/kmodloader /etc/modules-boot.d/; then
+				boot_log "early module load reported an error/timeout; continuing discovery"
+			fi
+		elif ! /sbin/kmodloader /etc/modules-boot.d/; then
+			boot_log "early module load reported an error; continuing discovery"
 		fi
-	elif ! /sbin/kmodloader /etc/modules-boot.d/; then
-		boot_log "early module load reported an error; continuing discovery"
-	fi
-	if command -v blkid >/dev/null 2>&1 || [ -x /sbin/block ]; then
-		boot_log "waiting up to 30 seconds for ext4 AIR5ROOT (partition 2)"
-		elapsed=0
-		while :; do
-			find_usb_root
-			found=$?
-			[ "$found" = 0 ] && break
-			[ "$found" = 2 ] && break
-			[ "$elapsed" -ge 30 ] && break
-			sleep 1
-			elapsed=$((elapsed + 1))
-		done
-		if [ -n "$ROOT_DEV" ]; then
-			boot_log "mounting $ROOT_DEV on $NEW_ROOT"
-			if mount -t ext4 -o rw,noatime "$ROOT_DEV" "$NEW_ROOT"; then
-				if [ -f "$NEW_ROOT/ckb01-system.conf" ]; then
-					if ckb01_system_mount "$NEW_ROOT"; then
-						boot_log "compressed persistent root ready: $ROOT_DEV"
+		if command -v blkid >/dev/null 2>&1 || [ -x /sbin/block ]; then
+			boot_log "waiting up to 30 seconds for ext4 AIR5ROOT (partition 2, source=${BOOT_SOURCE:-auto})"
+			elapsed=0
+			while :; do
+				find_usb_root
+				found=$?
+				[ "$found" = 0 ] && break
+				[ "$found" = 2 ] && break
+				[ "$elapsed" -ge 30 ] && break
+				sleep 1
+				elapsed=$((elapsed + 1))
+			done
+			if [ -n "$ROOT_DEV" ]; then
+				boot_log "mounting $ROOT_DEV on $NEW_ROOT"
+				if mount -t ext4 -o rw,noatime "$ROOT_DEV" "$NEW_ROOT"; then
+					if [ -f "$NEW_ROOT/ckb01-system.conf" ]; then
+						if ckb01_system_mount "$NEW_ROOT"; then
+							boot_log "compressed persistent root ready: $ROOT_DEV"
+							unset INITRAMFS
+							unmount_early_fs
+							exec /bin/busybox switch_root "$NEW_ROOT" /sbin/init
+						fi
+						boot_log "compressed root failed validation/mount; using RAM recovery"
+						ckb01_system_cleanup "$NEW_ROOT"
+					elif [ -f "$NEW_ROOT/etc/openwrt_release" ] &&
+					   [ -x "$NEW_ROOT/sbin/init" ] &&
+					   [ -d "$NEW_ROOT/lib/modules/$(uname -r)" ] &&
+					   [ "$(cat "$NEW_ROOT/usr/share/ckb01-system/build-id" 2>/dev/null)" = "$(cat /usr/share/ckb01-system/build-id 2>/dev/null)" ]; then
+						boot_log "persistent root ready: $ROOT_DEV; starting OpenWrt"
 						unset INITRAMFS
 						unmount_early_fs
 						exec /bin/busybox switch_root "$NEW_ROOT" /sbin/init
 					fi
-					boot_log "compressed root failed validation/mount; using RAM recovery"
-					ckb01_system_cleanup "$NEW_ROOT"
-				elif [ -f "$NEW_ROOT/etc/openwrt_release" ] &&
-				   [ -x "$NEW_ROOT/sbin/init" ] &&
-				   [ -d "$NEW_ROOT/lib/modules/$(uname -r)" ] &&
-				   [ "$(cat "$NEW_ROOT/usr/share/ckb01-system/build-id" 2>/dev/null)" = "$(cat /usr/share/ckb01-system/build-id 2>/dev/null)" ]; then
-					boot_log "persistent root ready: $ROOT_DEV; starting OpenWrt"
-					unset INITRAMFS
-					unmount_early_fs
-					exec /bin/busybox switch_root "$NEW_ROOT" /sbin/init
+					boot_log "AIR5ROOT lacks OpenWrt init or matching kernel modules"
+					umount "$NEW_ROOT" || umount -l "$NEW_ROOT"
+				else
+					boot_log "cannot mount AIR5ROOT; using RAM recovery"
 				fi
-				boot_log "AIR5ROOT lacks OpenWrt init or matching kernel modules"
-				umount "$NEW_ROOT" || umount -l "$NEW_ROOT"
 			else
-				boot_log "cannot mount AIR5ROOT; using RAM recovery"
+				boot_log "no unique AIR5ROOT found (source=${BOOT_SOURCE:-auto})"
 			fi
 		else
-			boot_log "no unique AIR5ROOT found"
+			boot_log "neither blkid nor block is available in initramfs"
 		fi
-	else
-		boot_log "neither blkid nor block is available in initramfs"
 	fi
 fi
 

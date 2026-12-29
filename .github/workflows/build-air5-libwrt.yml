@@ -300,6 +300,109 @@ jobs:
           # Always preserve the raw compiled FIT as fallback.
           cp "${fits[0]}" artifacts/uimage-initramfs.itb
           cp "${fits[0]}" artifacts/libwrt-qualcommax-ipq807x-oppo_ckb01-initramfs-uImage.itb
+          (cd artifacts && sha256sum uimage-initramfs.itb > uimage-initramfs.itb.sha256)
+          [ -s wrt/files/usr/share/ckb01-system/build-id ] && \
+            cp wrt/files/usr/share/ckb01-system/build-id artifacts/ckb01-build-id.txt
+
+          # Advisory compatibility check against SoftBank-Air-5-U-Boot air5_fit_ok() / STOCK_MAX.
+          if ! python3 - artifacts/uimage-initramfs.itb artifacts/uboot-compat-report.json <<'PY' 2>&1 | tee logs/uboot-fit-check.log
+          import hashlib, json, struct, subprocess, sys, tempfile, zlib
+          from pathlib import Path
+
+          fit = Path(sys.argv[1])
+          out_json = Path(sys.argv[2])
+          AIR5_FIT = 0x44000000
+          AIR5_FIT_MAX = 40 * 1024 * 1024
+          STOCK_MAX = 30328832
+
+          def cmd(*args):
+              r = subprocess.run([str(a) for a in args], capture_output=True, check=False)
+              if r.returncode != 0:
+                  raise ValueError(f"{args[0]} failed: {r.stderr.decode(errors='replace').strip()[:240]}")
+              return r.stdout
+
+          def prop(blob, node, name, kind="s"):
+              v = cmd("fdtget", "-t", kind, blob, node, name).decode().strip()
+              if kind == "x":
+                  return [int(w, 16) for w in v.split()]
+              if kind == "bx":
+                  return bytes(int(w, 16) for w in v.split())
+              return v
+
+          def has_prop(blob, node, name):
+              r = subprocess.run(["fdtget", str(blob), node, name], capture_output=True, check=False)
+              return r.returncode == 0
+
+          def children(blob, node):
+              return cmd("fdtget", "-l", blob, node).decode().split()
+
+          fit_bytes = fit.stat().st_size
+          assert 0 < fit_bytes <= AIR5_FIT_MAX, f"FIT size {fit_bytes} exceeds AIR5_FIT_MAX ({AIR5_FIT_MAX})"
+          default_conf = prop(fit, "/configurations", "default")
+          conf = f"/configurations/{default_conf}"
+          assert not has_prop(fit, conf, "ramdisk"), "FIT default config must not specify ramdisk"
+          assert not has_prop(fit, conf, "loadables"), "FIT default config must not specify loadables"
+          k_node = prop(fit, conf, "kernel")
+          f_node = prop(fit, conf, "fdt")
+          images = children(fit, "/images")
+          k_path, f_path = f"/images/{k_node}", f"/images/{f_node}"
+          assert prop(fit, k_path, "type") == "kernel"
+          assert prop(fit, k_path, "arch") == "arm64"
+          assert prop(fit, k_path, "os") == "linux"
+          assert prop(fit, k_path, "compression") == "gzip"
+          k_load = prop(fit, k_path, "load", "x")[-1]
+          k_entry = prop(fit, k_path, "entry", "x")[-1]
+          assert k_load == 0x41000000 and k_entry == 0x41000000, f"load={hex(k_load)} entry={hex(k_entry)}"
+          assert prop(fit, f_path, "type") == "flat_dt"
+          assert prop(fit, f_path, "arch") == "arm64"
+          assert prop(fit, f_path, "compression") == "none"
+          assert not has_prop(fit, f_path, "load"), "FIT fdt must not specify load"
+
+          with tempfile.TemporaryDirectory() as td:
+              work = Path(td)
+              payloads = {}
+              for node in (k_node, f_node):
+                  p = work / f"{node}.bin"
+                  cmd("dumpimage", "-T", "flat_dt", "-p", images.index(node), "-o", p, fit)
+                  data = p.read_bytes()
+                  verified_hashes = 0
+                  for ch in children(fit, f"/images/{node}"):
+                      if ch.startswith("hash"):
+                          hp = f"/images/{node}/{ch}"
+                          assert not has_prop(fit, hp, "ignore"), f"{hp} has ignore"
+                          algo = prop(fit, hp, "algo")
+                          want = prop(fit, hp, "value", "bx")
+                          got = struct.pack(">I", zlib.crc32(data)) if algo == "crc32" else hashlib.new(algo, data).digest()
+                          assert got == want, f"hash mismatch in {hp}"
+                          verified_hashes += 1
+                  assert verified_hashes > 0, f"{node} has no hash subnode"
+                  payloads[node] = data
+              k_data = payloads[k_node]
+              assert len(k_data) >= 18
+              isize = struct.unpack_from("<I", k_data, len(k_data) - 4)[0]
+              assert 0 < isize <= AIR5_FIT - k_load, f"gzip ISIZE {isize} exceeds {AIR5_FIT - k_load}"
+              dtb_path = work / "ckb01.dtb"
+              dtb_path.write_bytes(payloads[f_node])
+              compat = prop(dtb_path, "/", "compatible").split()
+              assert "oppo,ckb01" in compat, f"unexpected DTB compatible: {compat}"
+
+          report = {
+              "uboot_air5_fit_ok": True,
+              "fit_bytes": fit_bytes,
+              "fit_sha256": hashlib.sha256(fit.read_bytes()).hexdigest(),
+              "kernel_load": hex(k_load),
+              "kernel_entry": hex(k_entry),
+              "kernel_gzip_isize": isize,
+              "fits_air5_fit_max_40m": fit_bytes <= AIR5_FIT_MAX,
+              "fits_stock_single_lun_max": fit_bytes <= STOCK_MAX,
+              "stock_max_bytes": STOCK_MAX,
+          }
+          out_json.write_text(json.dumps(report, indent=2) + "\n")
+          print(json.dumps(report, indent=2))
+          PY
+          then
+            echo '::warning title=CKB01 U-Boot FIT check::FIT failed advisory SoftBank-Air-5-U-Boot air5_fit_ok() check; raw FIT retained.'
+          fi
 
           rootfs_tar="$(find wrt/bin/targets/qualcommax/ipq807x -maxdepth 1 \
             \( -name '*-oppo_ckb01*-rootfs.tar.gz' -o -name '*-qualcommax-ipq807x-rootfs.tar.gz' \) \
@@ -311,7 +414,7 @@ jobs:
             cp "$rootfs_tar" artifacts/
             rootfs_opts=(--rootfs "$rootfs_tar")
             if ! python3 ci/scripts/ckb01/ckb01-sdx55-rw-image.py "$rootfs_tar" \
-              --output artifacts/nand 2>&1 | tee logs/nand-image.log; then
+              --total-mib 140 --output artifacts/nand 2>&1 | tee logs/nand-image.log; then
               echo '::warning title=CKB01 NAND packaging::SDX55 NAND image packaging warned/failed; continuing with other artifacts.'
             fi
           else
@@ -332,15 +435,25 @@ jobs:
             | sort -z | xargs -0 sha256sum) > logs/artifact-sha256sums
           cp logs/artifact-sha256sums artifacts/sha256sums
 
+          fit_sha="$(awk '{print $1}' artifacts/uimage-initramfs.itb.sha256 2>/dev/null || echo 'N/A')"
+          fit_size="$(stat -c '%s' artifacts/uimage-initramfs.itb 2>/dev/null || echo '0')"
+          rw_sha="$(awk '{print $1}' artifacts/nand/air5-rw.img.sha256 2>/dev/null || echo 'N/A')"
+          rw_size="$(stat -c '%s' artifacts/nand/air5-rw.img 2>/dev/null || echo '0')"
+          build_id="$(cat artifacts/ckb01-build-id.txt 2>/dev/null || echo 'N/A')"
+
           {
             echo '## SoftBank Air 5 (OPPO CKB01) - LibWrt 25.12-nss (Dual-Core NSS + USB/NAND Persistence)'
             echo "- CI Commit: \`$GITHUB_SHA\`"
             echo "- LibWrt Source: \`${{ inputs.libwrt_repo }}@${{ inputs.libwrt_ref }}\` (\`${{ steps.cache_keys.outputs.wrt_sha }}\`)"
+            echo "- Build ID: \`$build_id\`"
             echo "- NSS Firmware: \`${{ inputs.nss_fw || '12.5' }}\` (512MB \`NSS_MEM_PROFILE_MEDIUM\` + \`ATH11K_MEM_PROFILE_512M\` + \`skb_recycler\` + compact dual-core pbuf)"
             echo "- NSS Core 0 + Core 1: dual-core enabled (PPE/EDMA + \`ath11k\` \`wifili\` + \`rmnet_nss\` + \`qca-nss-ecm\` RAWIP + C2C + multi-CPU RPS)"
-            echo "- Persistence: SquashFS lower + ext4 \`AIR5ROOT\` upper/work for both external USB (\`air5-ckb01-usb.img.gz\`) and SDX55 NAND Dual-LUN (\`nand/air5-rw.img.gz\` + \`ckb01-sdx55-upgrade\`)"
+            echo "- Persistence: SquashFS lower + ext4 \`AIR5ROOT\` upper/work for external USB (\`air5-ckb01-usb.img.gz\`) and **140 MiB** SDX55 NAND Dual-LUN (\`nand/air5-rw.img\`, \`nand/air5-rw.img.gz\`, \`ckb01-sdx55-upgrade\`)"
+            echo "- U-Boot Web Recovery (\`SoftBank-Air-5-U-Boot\`): \`/init\` honors \`air5.boot_source=ram|external|internal\`; \`air5-rw.img\` verified against \`air5_layout()\` (exact \`146800640\` bytes / 140 MiB)"
+            echo "  - FIT (\`uimage-initramfs.itb\`, \`$fit_size\` bytes): \`$fit_sha\`"
+            echo "  - SDX55 LUN1 (\`nand/air5-rw.img\`, \`$rw_size\` bytes, uncompressed for \`/air5/restore\`): \`$rw_sha\`"
             echo "- LAN1 (PHY8): WAN (DHCP); LAN2 (PHY9): LAN (\`192.168.5.1\`)"
-            echo "- Artifacts: \`uimage-initramfs.itb\`, \`air5-ckb01-usb.img.gz\`, \`air5-ckb01-usb-default.img.gz\`, \`nand/air5-rw.img\`, \`nand/air5-rw.img.gz\`"
+            echo "- Artifacts: \`uimage-initramfs.itb\`, \`uimage-initramfs.itb.sha256\`, \`air5-ckb01-usb.img.gz\`, \`air5-ckb01-usb-default.img.gz\`, \`nand/air5-rw.img\`, \`nand/air5-rw.img.gz\`, \`nand/air5-rw.img.sha256\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload firmware artifacts
@@ -374,9 +487,11 @@ jobs:
           files=()
           for f in \
             artifacts/libwrt-qualcommax-ipq807x-oppo_ckb01-initramfs-uImage.itb \
+            artifacts/uimage-initramfs.itb.sha256 \
             artifacts/air5-ckb01-usb.img.gz \
             artifacts/air5-ckb01-usb-default.img.gz \
-            artifacts/nand/air5-rw.img.gz; do
+            artifacts/nand/air5-rw.img.gz \
+            artifacts/nand/air5-rw.img.sha256; do
             [ -s "$f" ] && files+=("$f")
           done
           gh release create "$TAG" "${files[@]}" \

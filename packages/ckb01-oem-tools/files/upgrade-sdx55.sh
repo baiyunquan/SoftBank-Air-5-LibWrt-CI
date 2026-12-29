@@ -6,7 +6,7 @@ set -eu
 umask 077
 
 FIT_PATH=""
-TOTAL_MIB=110
+TOTAL_MIB=140
 MODE=dual_lun
 SWITCH_DELAY_SEC=12
 DRY_RUN=0
@@ -14,10 +14,10 @@ ROOTFS_SRC=/
 
 usage() {
 	cat <<EOF
-Usage: $0 [--fit /boot/uimage-initramfs.itb] [--total-mib 110] [--mode dual_lun|single_lun_timed|ram_only] [--rootfs DIR] [--dry-run]
+Usage: $0 [--fit /boot/uimage-initramfs.itb] [--total-mib 140] [--mode dual_lun|single_lun_timed|ram_only] [--rootfs DIR] [--dry-run]
 Defaults:
   --fit        /boot/uimage-initramfs.itb (from boot+root partition 1)
-  --total-mib  110 (80..120 MiB MBR disk image in SDX55 /data/air5-openwrt/air5-rw.img)
+  --total-mib  140 (80..160 MiB MBR disk image in SDX55 /data/air5-openwrt/air5-rw.img)
   --mode       dual_lun
 EOF
 }
@@ -44,7 +44,7 @@ log() { printf 'ckb01-sdx55-upgrade: %s\n' "$*"; }
 case "$TOTAL_MIB" in
 	''|*[!0-9]*) fail "--total-mib must be an integer ($TOTAL_MIB)" ;;
 esac
-[ "$TOTAL_MIB" -ge 80 ] && [ "$TOTAL_MIB" -le 120 ] || fail '--total-mib must be between 80 and 120 to fit SDX55 /data safely'
+[ "$TOTAL_MIB" -ge 80 ] && [ "$TOTAL_MIB" -le 160 ] || fail '--total-mib must be between 80 and 160 to fit SDX55 /data and U-Boot AIR5_MAX safely'
 
 case "$MODE" in
 	dual_lun|single_lun_timed|ram_only) ;;
@@ -193,24 +193,27 @@ fi
 rootfs_mb=$(du -sm "$WORK/rootfs" | awk '{print $1}')
 p2_mib=$((TOTAL_MIB - 2))
 [ -s "$WORK/rootfs/usr/share/ckb01-system/build-id" ] || fail 'Missing system build ID; boot a matching compressed-system USB build first'
+build_id=$(cat "$WORK/rootfs/usr/share/ckb01-system/build-id")
 mkdir -p "$WORK/carrier/upper" "$WORK/carrier/work"
 chmod 755 "$WORK/carrier/upper"
 chmod 700 "$WORK/carrier/work"
 mksquashfs "$WORK/rootfs" "$WORK/carrier/system.squashfs" -noappend -comp xz -processors 2 >/dev/null
+rm -rf "$WORK/rootfs"
 chmod 600 "$WORK/carrier/system.squashfs"
 sq_sha=$(sha256sum "$WORK/carrier/system.squashfs" | awk '{print $1}')
 sq_bytes=$(wc -c <"$WORK/carrier/system.squashfs")
 [ "$sq_bytes" -lt $(((p2_mib - 16) * 1048576)) ] || fail 'Compressed system leaves less than 16 MiB for metadata and writable data'
-build_id=$(cat "$WORK/rootfs/usr/share/ckb01-system/build-id")
 printf 'FORMAT=ckb01-squashfs-v1\nBUILD_ID=%s\nKERNEL_RELEASE=%s\nSYSTEM_SHA256=%s\n' "$build_id" "$kver" "$sq_sha" > "$WORK/carrier/ckb01-system.conf"
 p2_sectors=$((p2_mib * 2048))
 total_sectors=$((TOTAL_MIB * 2048))
 dd if=/dev/zero of="$WORK/part2.ext4" bs=512 count=1 seek=$((p2_sectors - 1)) >/dev/null 2>&1
 mkfs.ext4 -F -L AIR5ROOT -O ^has_journal -m 1 -N 16384 -E discard -d "$WORK/carrier" "$WORK/part2.ext4" >/dev/null
+rm -rf "$WORK/carrier"
 e2fsck -f -n "$WORK/part2.ext4" >/dev/null
 
 dd if=/dev/zero of="$WORK/air5-rw.img" bs=512 count=1 seek=$((total_sectors - 1)) >/dev/null 2>&1
 dd if="$WORK/part2.ext4" of="$WORK/air5-rw.img" bs=1048576 seek=2 conv=notrunc >/dev/null 2>&1
+rm -f "$WORK/part2.ext4"
 sfdisk --no-reread "$WORK/air5-rw.img" >/dev/null <<EOF
 label: dos
 unit: sectors
@@ -222,8 +225,9 @@ sfdisk --verify "$WORK/air5-rw.img" >/dev/null
 
 raw_sha256=$(sha256sum "$WORK/air5-rw.img" | awk '{print $1}')
 gzip -c "$WORK/air5-rw.img" >"$WORK/air5-rw.img.gz"
+rm -f "$WORK/air5-rw.img"
 gz_bytes=$(wc -c <"$WORK/air5-rw.img.gz")
-log "Built air5-rw.img (${TOTAL_MIB} MiB raw sha256=$raw_sha256, gz=${gz_bytes} bytes, rootfs=${rootfs_mb} MiB)"
+log "Built air5-rw.img (${TOTAL_MIB} MiB raw sha256=$raw_sha256, build_id=$build_id, gz=${gz_bytes} bytes, rootfs=${rootfs_mb} MiB)"
 
 # Prepare SDX55 control files locally in $WORK/sdx55
 mkdir -p "$WORK/sdx55"
@@ -438,9 +442,15 @@ old_rw_mb=$(printf '%s\n' "$preflight" | sed -n 's/.*OLD_RW_MB=\([0-9]*\).*/\1/p
 cur_fit_sha=$(printf '%s\n' "$preflight" | sed -n 's/.*CUR_FIT_SHA=\([0-9a-f]*\).*/\1/p')
 
 [ -n "$avail_data" ] && [ -n "$avail_tmp" ] || fail 'Could not parse SDX55 preflight output'
-[ "$avail_tmp" -ge 30 ] || fail "SDX55 /tmp free space too low (${avail_tmp}M < 30M)"
+need_tmp_mb=$((gz_bytes / 1048576 + 8))
+[ "$need_tmp_mb" -ge 30 ] || need_tmp_mb=30
+[ "$avail_tmp" -ge "$need_tmp_mb" ] || fail "SDX55 /tmp free space too low (${avail_tmp}M < ${need_tmp_mb}M)"
+need_stage_mb=$((sq_bytes / 1048576 + 16))
+[ "$avail_data" -ge "$need_stage_mb" ] || fail "Insufficient SDX55 /data free space to stage new air5-rw.img (free=${avail_data}M < ${need_stage_mb}M)"
 effective_data=$((avail_data + ${old_rw_mb:-0}))
-[ "$effective_data" -ge "$TOTAL_MIB" ] || fail "Insufficient SDX55 /data capacity (free=${avail_data}M + old_img=${old_rw_mb}M < ${TOTAL_MIB}M)"
+if [ "$effective_data" -lt "$TOTAL_MIB" ]; then
+	log "NOTE: SDX55 /data uncompressed budget (${effective_data}M) < ${TOTAL_MIB}M; relying on UBIFS zero-block compression for spare ext4 blocks"
+fi
 
 # Step 1: Update /usr/lib/oppo/ipqimage.bin if FIT changed
 if [ "$cur_fit_sha" = "$fit_sha256" ]; then

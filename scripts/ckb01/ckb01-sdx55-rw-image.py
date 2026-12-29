@@ -17,6 +17,7 @@ import tempfile
 
 IMAGE_NAME = "air5-rw.img"
 IMAGE_GZ_NAME = "air5-rw.img.gz"
+IMAGE_SHA256_NAME = "air5-rw.img.sha256"
 REPORT_NAME = "sdx55-rw-image-report.json"
 SECTOR_SIZE = 512
 
@@ -24,9 +25,9 @@ PARTITION_1_START = 2048
 PARTITION_1_SECTORS = 2048  # 1 MiB unformatted spacer (NOT FAT / NOT AIR5BOOT)
 PARTITION_2_START = PARTITION_1_START + PARTITION_1_SECTORS  # 4096
 
-DEFAULT_TOTAL_MIB = 110
+DEFAULT_TOTAL_MIB = 140
 MIN_TOTAL_MIB = 64
-MAX_TOTAL_MIB = 120
+MAX_TOTAL_MIB = 160
 DEFAULT_INODES = 16384
 
 
@@ -115,6 +116,27 @@ def verify(image, total_mib=DEFAULT_TOTAL_MIB, work=None, daede=False):
                 "partition 1 must stay unformatted (no FAT signature)",
             )
 
+            # Match SoftBank-Air-5-U-Boot air5_layout() superblock invariants at LBA 4096 + 1024.
+            stream.seek(PARTITION_2_START * SECTOR_SIZE + 1024)
+            sb = stream.read(1024)
+            require(len(sb) == 1024, "truncated ext4 superblock at LBA 4096 + 1024")
+            s_blocks_count = struct.unpack_from("<I", sb, 4)[0]
+            s_log_block_size = struct.unpack_from("<I", sb, 24)[0]
+            require(
+                s_log_block_size <= 2,
+                f"ext4 s_log_block_size={s_log_block_size} exceeds U-Boot air5_layout() limit (<=2)",
+            )
+            expected_blocks = expected_p2_bytes >> (10 + s_log_block_size)
+            require(sb[56:58] == b"\x53\xef", "missing ext4 superblock magic 0xEF53 at LBA 4096 + 1024")
+            require(
+                s_blocks_count == expected_blocks,
+                f"ext4 s_blocks_count={s_blocks_count} does not match expected {expected_blocks}",
+            )
+            require(
+                sb[120:129] == b"AIR5ROOT\x00",
+                "ext4 superblock volume name at sb+120 must be NUL-terminated AIR5ROOT",
+            )
+
             part2_file = work / "partition-2.ext4"
             stream.seek(PARTITION_2_START * SECTOR_SIZE)
             with part2_file.open("wb") as out:
@@ -129,6 +151,7 @@ def verify(image, total_mib=DEFAULT_TOTAL_MIB, work=None, daede=False):
             "image": image.name,
             "image_bytes": expected_bytes,
             "image_sha256": sha256(image),
+            "uboot_air5_layout": "passed",
             "partition_table": "MBR / DOS",
             "partition_1": {
                 "bootable": False,
@@ -173,6 +196,7 @@ def package(rootfs_tarball, output_dir, total_mib=DEFAULT_TOTAL_MIB, inodes=DEFA
     output_dir.mkdir(parents=True, exist_ok=True)
     image = output_dir / IMAGE_NAME
     image_gz = output_dir / IMAGE_GZ_NAME
+    image_sha256_path = output_dir / IMAGE_SHA256_NAME
     report_path = output_dir / REPORT_NAME
 
     with tempfile.TemporaryDirectory() as td:
@@ -210,6 +234,8 @@ def package(rootfs_tarball, output_dir, total_mib=DEFAULT_TOTAL_MIB, inodes=DEFA
     with image.open("rb") as src, gzip.open(image_gz, "wb", compresslevel=6) as dst:
         shutil.copyfileobj(src, dst)
 
+    image_sha256_path.write_text(f"{report['image_sha256']}  {IMAGE_NAME}\n")
+    report["image_sha256_file"] = image_sha256_path.name
     report["compressed_image"] = image_gz.name
     report["compressed_bytes"] = image_gz.stat().st_size
     report["compressed_sha256"] = sha256(image_gz)
